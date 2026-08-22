@@ -1,0 +1,9 @@
+node_modules
+.next
+.env
+.env.local
+*.log
+npm-debug.log*
+dist
+.DS_Store
+*.tsbuildinfo

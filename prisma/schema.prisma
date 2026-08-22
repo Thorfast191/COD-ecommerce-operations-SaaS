@@ -1,0 +1,347 @@
+// Bhorosa — multi-tenant COD operations schema
+//
+// Tenant isolation: every operational table carries merchantId and all
+// application queries MUST filter by it. The one deliberate exception is the
+// cross-merchant risk pool (PhoneOrderEvent + GlobalPhoneProfile), which is
+// designed from day one to aggregate signal across tenants without leaking
+// tenant-private order content — see the comments on those two models.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy, auth, billing (stubbed)
+// ---------------------------------------------------------------------------
+
+model Merchant {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  phone     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users              User[]
+  customers          Customer[]
+  orders             Order[]
+  verificationCalls  VerificationCall[]
+  courierShipments   CourierShipment[]
+  courierRemittances CourierRemittance[]
+  subscription       Subscription?
+
+  @@map("merchants")
+}
+
+enum UserRole {
+  OWNER
+  STAFF
+}
+
+model User {
+  id           String   @id @default(cuid())
+  merchantId   String
+  merchant     Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  email        String
+  passwordHash String
+  role         UserRole @default(OWNER)
+  createdAt    DateTime @default(now())
+
+  @@unique([merchantId, email])
+  @@index([email])
+  @@map("users")
+}
+
+enum PlanTier {
+  TRIAL
+  STARTER
+  GROWTH
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+// Billing is stubbed for MVP (no real payment provider wired up) but the
+// hook point — one subscription per merchant, a status, a provider customer
+// id — is modeled now so billing can be turned on later without a schema
+// migration touching every other table.
+model Subscription {
+  id                   String             @id @default(cuid())
+  merchantId           String             @unique
+  merchant             Merchant           @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  plan                 PlanTier           @default(TRIAL)
+  status               SubscriptionStatus @default(TRIALING)
+  billingProviderRef   String? // e.g. future Stripe customer/subscription id
+  trialEndsAt          DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@map("subscriptions")
+}
+
+// ---------------------------------------------------------------------------
+// Customers (per-merchant view) + Orders
+// ---------------------------------------------------------------------------
+
+// A merchant's own record of a buyer. Deliberately separate from the global
+// risk pool below: this table can hold PII (name, address) scoped to one
+// tenant, while the cross-tenant pool only ever sees phone + outcome codes.
+model Customer {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  phone      String // normalized E.164, e.g. +8801XXXXXXXXX
+  name       String?
+  address    String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  orders Order[]
+
+  @@unique([merchantId, phone])
+  @@index([phone])
+  @@map("customers")
+}
+
+enum OrderStatus {
+  PENDING_VERIFICATION
+  VERIFIED
+  UNVERIFIED
+  CANCELED
+  DISPATCHED
+  DELIVERED
+  REJECTED
+  RETURNED
+}
+
+model Order {
+  id          String      @id @default(cuid())
+  merchantId  String
+  merchant    Merchant    @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  customerId  String
+  customer    Customer    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  phone       String // denormalized copy of customer.phone for fast lookups/joins
+  status      OrderStatus @default(PENDING_VERIFICATION)
+  items       Json // [{ name, qty, price }]
+  amount      Int // in paisa/poysha-equivalent smallest unit (BDT * 100)
+  address     String
+  district    String?
+
+  // Rule-based risk snapshot computed at intake time (see src/lib/risk.ts).
+  // Stored (not just computed on read) so the dashboard can filter/sort on it
+  // and so we keep an auditable record of what the merchant was told at the
+  // time they decided to dispatch or cancel.
+  riskTier    RiskTier @default(UNKNOWN)
+  riskScore   Int      @default(0)
+  riskReasons String[] @default([])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  verificationCalls VerificationCall[]
+  shipment          CourierShipment?
+
+  @@index([merchantId, status])
+  @@index([merchantId, createdAt])
+  @@index([phone])
+  @@map("orders")
+}
+
+// ---------------------------------------------------------------------------
+// Verification (IVR / WhatsApp / SMS) — provider is mocked for MVP
+// ---------------------------------------------------------------------------
+
+enum VerificationChannel {
+  IVR
+  WHATSAPP
+  SMS
+}
+
+enum VerificationStatus {
+  QUEUED
+  SENT
+  CONFIRMED
+  DECLINED
+  NO_RESPONSE
+  FAILED
+}
+
+model VerificationCall {
+  id           String              @id @default(cuid())
+  merchantId   String
+  merchant     Merchant            @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  orderId      String
+  order        Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  channel      VerificationChannel
+  status       VerificationStatus  @default(QUEUED)
+  providerRef  String? // mock/real provider's message or call id
+  providerMeta Json? // raw stub payload for debugging/demo purposes
+  attemptedAt  DateTime?
+  respondedAt  DateTime?
+  createdAt    DateTime            @default(now())
+
+  @@index([merchantId, orderId])
+  @@map("verification_calls")
+}
+
+// ---------------------------------------------------------------------------
+// Courier integration — abstract behind src/lib/couriers, one live (Steadfast
+// style) implementation for MVP, others stubbed.
+// ---------------------------------------------------------------------------
+
+enum CourierName {
+  STEADFAST
+  PATHAO
+  REDX
+}
+
+enum ShipmentStatus {
+  PENDING
+  CONSIGNMENT_CREATED
+  IN_TRANSIT
+  DELIVERED
+  PARTIAL_DELIVERED
+  RETURNED
+  LOST
+  CANCELED
+}
+
+model CourierShipment {
+  id             String         @id @default(cuid())
+  merchantId     String
+  merchant       Merchant       @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  orderId        String         @unique
+  order          Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  courier        CourierName
+  consignmentId  String? // courier's tracking/consignment id once created
+  status         ShipmentStatus @default(PENDING)
+  codAmount      Int
+  trackingEvents Json[] @default([]) // append-only log of raw webhook/poll payloads
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  remittanceLines CourierRemittanceLine[]
+
+  @@index([merchantId, status])
+  @@index([courier, consignmentId])
+  @@map("courier_shipments")
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation (v2, scaffolded now so the shipment model doesn't need to
+// change later) — match courier remittance reports against shipments.
+// ---------------------------------------------------------------------------
+
+enum RemittanceMatchStatus {
+  UNMATCHED
+  MATCHED
+  MISMATCHED
+}
+
+model CourierRemittance {
+  id         String      @id @default(cuid())
+  merchantId String
+  merchant   Merchant    @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  courier    CourierName
+  reportRef  String // courier's statement/report identifier
+  importedAt DateTime    @default(now())
+
+  lines CourierRemittanceLine[]
+
+  @@index([merchantId, courier])
+  @@map("courier_remittances")
+}
+
+model CourierRemittanceLine {
+  id            String                @id @default(cuid())
+  remittanceId  String
+  remittance    CourierRemittance     @relation(fields: [remittanceId], references: [id], onDelete: Cascade)
+  shipmentId    String?
+  shipment      CourierShipment?      @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  consignmentId String
+  reportedAmount Int
+  status        RemittanceMatchStatus @default(UNMATCHED)
+  note          String?
+
+  @@index([remittanceId])
+  @@map("courier_remittance_lines")
+}
+
+// ---------------------------------------------------------------------------
+// Cross-merchant risk pool — THE MOAT
+//
+// Design intent: any merchant should be able to ask "is this phone number
+// risky?" and get a trustworthy answer built from every merchant's history,
+// WITHOUT any merchant being able to see another merchant's orders, prices,
+// products, or addresses.
+//
+// We split this into two models:
+//
+// 1. PhoneOrderEvent — an append-only ledger. Each row records only the
+//    minimum needed to compute an outcome rate: which phone, what happened
+//    (delivered/rejected/returned/etc.), and which merchant reported it (kept
+//    for dedup/audit, NEVER exposed to other merchants via the API — the
+//    application layer only ever lets a merchant list their OWN events).
+//
+// 2. GlobalPhoneProfile — the aggregate, rebuilt from the ledger. This is the
+//    only thing the API exposes cross-tenant: counts and rates, plus a
+//    derived risk tier. No merchant identity, no order content.
+//
+// This keeps the "shared risk pool" real (every merchant's outcomes feed it)
+// while keeping the actual leak surface to rates only.
+// ---------------------------------------------------------------------------
+
+enum PhoneEventType {
+  DISPATCHED
+  DELIVERED
+  REJECTED
+  RETURNED
+  CANCELED
+}
+
+model PhoneOrderEvent {
+  id         String         @id @default(cuid())
+  phone      String // normalized E.164 — the only cross-tenant join key
+  merchantId String // provenance for audit/dedup only — never surfaced to other tenants
+  orderId    String // originating order id, same visibility rule as merchantId
+  eventType  PhoneEventType
+  amount     Int // kept coarse-grained (smallest unit) for potential future weighting; no product/address
+  createdAt  DateTime       @default(now())
+
+  @@index([phone])
+  @@index([merchantId])
+  @@map("phone_order_events")
+}
+
+enum RiskTier {
+  UNKNOWN
+  LOW
+  MEDIUM
+  HIGH
+}
+
+model GlobalPhoneProfile {
+  phone           String   @id // normalized E.164, primary key doubles as the join key
+  totalOrders     Int      @default(0)
+  totalDelivered  Int      @default(0)
+  totalRejected   Int      @default(0)
+  totalReturned   Int      @default(0)
+  totalCanceled   Int      @default(0)
+  rejectRate      Float    @default(0) // totalRejected / totalOrders
+  returnRate      Float    @default(0) // totalReturned / totalOrders
+  riskTier        RiskTier @default(UNKNOWN)
+  merchantsSeen   Int      @default(0) // distinct merchant count, not identities — supports "seen across N merchants" without naming them
+  lastEventAt     DateTime?
+  updatedAt       DateTime @updatedAt
+
+  @@map("global_phone_profiles")
+}
